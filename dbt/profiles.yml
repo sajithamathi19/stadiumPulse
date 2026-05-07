@@ -1,0 +1,11 @@
+stadiumPulse:
+  target: dev
+  outputs:
+    dev:
+      type: clickhouse
+      schema: stadiumdb
+      host: localhost
+      port: 8123
+      user: default
+      password: ""
+      secure: false

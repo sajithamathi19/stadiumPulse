@@ -1,0 +1,57 @@
+version: 2
+
+models:
+  - name: stg_pos_transactions
+    description: "Cleaned POS transactions. Duplicates removed. Total amount calculated."
+    columns:
+      - name: event_id
+        description: "Unique ID for every transaction"
+        tests:
+          - unique                              # no two rows have same event_id
+          - not_null                            # event_id is never empty
+      - name: fan_id
+        tests:
+          - not_null
+      - name: total_amount
+        tests:
+          - not_null
+
+  - name: stg_gate_scans
+    description: "Cleaned gate scan events. Duplicates removed."
+    columns:
+      - name: event_id
+        tests:
+          - unique
+          - not_null
+      - name: fan_id
+        tests:
+          - not_null
+
+  - name: stg_section_occupancy
+    description: "Cleaned section occupancy readings. Density category added."
+    columns:
+      - name: event_id
+        tests:
+          - unique
+          - not_null
+      - name: density_category
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['low', 'medium', 'high']  # must be one of these 3
+
+  - name: stg_weather
+    description: "Cleaned weather events. Temp category added for ML."
+    columns:
+      - name: event_id
+        tests:
+          - unique
+          - not_null
+
+  - name: stg_city_events
+    description: "Cleaned city events. Competition level added for ML."
+    columns:
+      - name: event_id
+        tests:
+          - unique
+          - not_null

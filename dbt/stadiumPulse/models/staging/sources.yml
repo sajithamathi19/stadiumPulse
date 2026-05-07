@@ -1,0 +1,17 @@
+version: 2
+
+sources:
+  - name: stadiumdb                              # this is what we call it in dbt
+    database: stadiumdb                          # actual ClickHouse database name
+    schema: stadiumdb                            # actual ClickHouse schema name
+    tables:
+      - name: pos_transactions                   # raw POS table
+        description: "Raw POS transactions from Kafka consumer"
+      - name: gate_scans                         # raw gate scans table
+        description: "Raw gate scan events from Kafka consumer"
+      - name: section_occupancy                  # raw occupancy table
+        description: "Raw section occupancy readings from Kafka consumer"
+      - name: weather_events                     # raw weather table
+        description: "Raw weather events from Kafka consumer"
+      - name: city_events                        # raw city events table
+        description: "Raw city events from Kafka consumer"

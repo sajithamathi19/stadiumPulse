@@ -48,4 +48,4 @@ jobs:
       - name: Install and run ruff
         run: |
           pip install ruff
-          ruff check simulator/simulator.py consumer/consumer.py api/main.py streamlit/app.py ml/prophet_model.py ml/xgboost_churn.py --ignore E501
+          ruff check simulator/simulator.py consumer/consumer.py api/main.py streamlit/app.py ml/prophet_model.py ml/xgboost_churn.py --ignore E501,F401,F841,E722

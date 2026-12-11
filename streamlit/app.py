@@ -55,7 +55,7 @@ def run_query(sql):
     except Exception as e:
         return None, str(e)
 
-from rag_sql import KEYWORD_PAIRS, KNOWN_SCHEMA, keyword_match, validate_sql, generate_sql  # noqa: E402,F401
+from rag_sql import KEYWORD_PAIRS, KNOWN_SCHEMA, keyword_match, validate_sql, generate_sql  # noqa: E402
 
 with st.sidebar:
     st.title("🏟️ StadiumPulse")
@@ -304,7 +304,7 @@ with tab4:
                     # SLOW PATH — Mistral + sqlglot validation
                     st.caption("🤖 Slow path — Mistral 7B + sqlglot validation")
                     try:
-                        import ollama  # noqa: F401  (ImportError -> friendly message below)
+                        import ollama  # ImportError -> friendly message below
                         generated_sql = generate_sql(prompt, check=lambda s: run_query(s)[1])
 
                         # sqlglot validation — 3 layers of defense

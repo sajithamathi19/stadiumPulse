@@ -24,7 +24,8 @@ def delivery_report(err, msg):
 # team form carry over. One 2-second tick = one game minute, so a full game (doors to final
 # buzzer) streams in ~8 minutes, then the next game starts. LIVE_SAMPLE thins the events so the
 # row-by-row consumer is not flooded (a real game is ~10x this volume).
-import os, sys
+import os  # noqa: E402
+import sys  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stadium_model as sm  # noqa: E402
 
@@ -250,7 +251,7 @@ def main():
                 send_event('city-events', city_event)
                 events_sent += 2
 
-            print(f"--- game {g.number} minute {g.minute:+d} ({"doors open" if g.minute < -60 else sm.phase_of(g.minute)}), "
+            print(f"--- game {g.number} minute {g.minute:+d} ({'doors open' if g.minute < -60 else sm.phase_of(g.minute)}), "
                   f"score {g.game.diff_at(g.minute):+d}, total events sent: {events_sent} ---")
             g.minute += 1
             tick += 1

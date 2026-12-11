@@ -34,3 +34,7 @@ dbt_packages/
 
 # Zip files
 *.zip
+# Local tool state
+.dbt/
+dbt/.user.yml
+dashboard/next-env.d.ts

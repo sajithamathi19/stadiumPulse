@@ -17,14 +17,25 @@ A stadium manager types 'which stall is running out of beer?' and gets an instan
 Kafka · Python · ClickHouse · PostgreSQL · Redis · dbt · FastAPI · React · D3.js · Streamlit · Ollama/Mistral · sqlglot · XGBoost · Prophet · Docker
 
 ## How to run
+Prerequisites: Docker Desktop, Node 18+, Ollama with `mistral` (for the RAG chat slow path), and the per-component
+Python venvs.
+
 ```bash
-docker compose up -d
-cd simulator && source venv/bin/activate && python3 simulator.py
-cd consumer && source venv/bin/activate && python3 consumer.py
-cd api && source venv/bin/activate && uvicorn main:app --reload --port 8000
-cd dashboard && node node_modules/next/dist/bin/next dev --port 3000
-cd streamlit && source venv/bin/activate && streamlit run app.py
+./demo.sh start    # Docker, Kafka, Redis, ClickHouse, simulator, consumer, API, dashboards, dbt (~35 s)
+./demo.sh status   # what is up, events processed, free memory
+./demo.sh stop     # stop everything; ClickHouse data is kept
+./demo.sh logs     # tail all app logs
 ```
+
+| URL | What |
+|---|---|
+| http://localhost:3000 | Live operations dashboard (seating heatmap, stand sales, pipeline health; WebSocket every 10 s) |
+| http://localhost:8501 | Analyst app: churn, demand forecast, cohorts, RAG chat |
+| http://localhost:8000/health | FastAPI; live stream on `ws://localhost:8000/ws` |
+
+Runs on an 8 GB laptop: Kafka/Zookeeper heaps are capped and ClickHouse uses a low-memory config
+(`clickhouse/`). The whole live stack uses about 1 GB; the local LLM loads on the first chat question and
+unloads after 90 s. Postgres is only needed for the benchmark: `docker compose --profile benchmark up -d postgres`.
 
 ## Architecture
 Two-path architecture:

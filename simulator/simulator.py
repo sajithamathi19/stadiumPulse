@@ -44,15 +44,29 @@ def generate_gate_scan_event():
         "entry_status": random.choice(["valid", "valid", "valid", "invalid"])
     }
 
-def generate_section_occupancy_event():
+SECTIONS = list(range(101, 149))
+SECTION_CAPACITY = 200
+SECTIONS_PER_TICK = 6  # 48 sections / 6 = every section refreshed every ~16s, inside the 60s Redis TTL
+# Each section drifts from its last value instead of jumping randomly, so the live heatmap looks realistic.
+_section_density = {s: random.uniform(15, 92) for s in SECTIONS}  # a few hot sections, like a real game
+_next_section = 0
+
+
+def generate_section_occupancy_event(section=None):
+    global _next_section
+    if section is None:
+        section = SECTIONS[_next_section % len(SECTIONS)]
+        _next_section += 1
+    density = min(100.0, max(0.0, _section_density[section] + random.uniform(-6, 6)))
+    _section_density[section] = density
     return {
         "event_id": fake.uuid4(),
         "event_type": "section_occupancy",
         "timestamp": datetime.now().isoformat(),
-        "section": random.randint(101, 148),
-        "capacity": 200,
-        "current_count": random.randint(0, 200),
-        "density_pct": round(random.uniform(0, 100), 1)
+        "section": section,
+        "capacity": SECTION_CAPACITY,
+        "current_count": round(density * SECTION_CAPACITY / 100),
+        "density_pct": round(density, 1)
     }
 
 def generate_weather_event():
@@ -158,12 +172,13 @@ def main():
                   f"with {gate_event['ticket_type']} ticket "
                   f"status: {gate_event['entry_status']}")
 
-            occupancy_event = generate_section_occupancy_event()
-            send_event('section-occupancy', occupancy_event)
-            events_sent += 1
-            print(f"[OCC] Section {occupancy_event['section']} "
-                  f"at {occupancy_event['density_pct']}% capacity "
-                  f"({occupancy_event['current_count']}/200 fans)")
+            for _ in range(SECTIONS_PER_TICK):
+                occupancy_event = generate_section_occupancy_event()
+                send_event('section-occupancy', occupancy_event)
+                events_sent += 1
+                print(f"[OCC] Section {occupancy_event['section']} "
+                      f"at {occupancy_event['density_pct']}% capacity "
+                      f"({occupancy_event['current_count']}/{SECTION_CAPACITY} fans)")
 
             weather_event = generate_weather_event()
             send_event('weather', weather_event)

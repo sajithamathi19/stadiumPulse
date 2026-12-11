@@ -5,6 +5,7 @@ import plotly.graph_objects as go
 from clickhouse_driver import Client
 import redis
 import json
+import os
 import sqlglot
 from datetime import datetime
 
@@ -360,8 +361,12 @@ Tables available:
 - stadiumdb.prophet_forecasts: stand_id, predicted_units, lower_bound, upper_bound, forecast_time
 Only write SELECT queries. Only use tables listed above. Return ONLY the SQL query, nothing else.
 """
-                        response_obj = ollama.chat(
-                            model='mistral',
+                        # Explicit client timeout: without it the chat spinner hangs forever if the model is slow to load.
+                        # keep_alive / num_ctx keep the model's memory footprint small on an 8 GB laptop.
+                        response_obj = ollama.Client(timeout=120).chat(
+                            model=os.environ.get('SP_LLM_MODEL', 'mistral'),
+                            keep_alive='90s',
+                            options={'temperature': 0, 'num_ctx': 2048},
                             messages=[
                                 {'role': 'system', 'content': schema_context},
                                 {'role': 'user', 'content': f"Write a SQL query for: {prompt}"}

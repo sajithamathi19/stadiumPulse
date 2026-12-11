@@ -8,12 +8,16 @@ services:
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
+      KAFKA_HEAP_OPTS: "-Xms64m -Xmx128m"   # JVM heap cap: the default lets the JVM grow and starve an 8 GB Mac
     ports:
       - "2181:2181"
 
   kafka:
     image: confluentinc/cp-kafka:7.5.0
     container_name: stadiumPulse_kafka
+    # After an unclean shutdown Zookeeper keeps the old broker registration for a few seconds and the
+    # first start fails with NodeExists; retrying fixes it automatically.
+    restart: on-failure
     depends_on:
       - zookeeper
     ports:
@@ -24,6 +28,8 @@ services:
       KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx384m"
+      KAFKA_LOG_RETENTION_HOURS: 24
 
   redis:
     image: redis:7.2
@@ -31,7 +37,10 @@ services:
     ports:
       - "6379:6379"
 
+  # Not used by the live app or RAG chat; only for the ClickHouse-vs-Postgres benchmark.
+  # Start it explicitly with: docker compose --profile benchmark up -d postgres
   postgres:
+    profiles: ["benchmark"]
     image: postgres:15
     container_name: stadiumPulse_postgres
     environment:
@@ -51,6 +60,8 @@ services:
       - "9000:9000"
     volumes:
       - clickhouse_data:/var/lib/clickhouse
+      - ./clickhouse/low-memory.xml:/etc/clickhouse-server/config.d/low-memory.xml:ro
+      - ./clickhouse/low-memory-users.xml:/etc/clickhouse-server/users.d/low-memory-users.xml:ro
 
 volumes:
   postgres_data:

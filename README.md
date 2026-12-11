@@ -22,8 +22,24 @@ label is a function of the model's own features.
 
 The Streamlit app reads these numbers from the `model_metrics` table, so it always shows the latest measured values.
 
-## Stack
-Kafka · Python · ClickHouse · PostgreSQL · Redis · dbt · FastAPI · React · D3.js · Streamlit · Ollama/Mistral · sqlglot · XGBoost · Prophet · Docker
+## Tech stack and why
+
+| Layer | Choice | Why this one |
+|---|---|---|
+| Event streaming | **Apache Kafka** | Five independent event streams (POS, gate scans, occupancy, weather, city events) need durable, replayable ingestion. Producers and consumers are decoupled, so the consumer can restart without losing events. |
+| Analytical store | **ClickHouse** | Columnar storage fits "aggregate millions of events by stand/section/hour". Measured 15.8x faster than PostgreSQL on the same query and data (`bench/`). |
+| Live state | **Redis** | The dashboard needs only the latest value per stand and section, in sub-millisecond reads. TTL keys expire stale sections automatically. |
+| Transformations | **dbt** | SQL models, versioned and tested in git, build the staging → gold layers. Incremental models avoid recomputing history. |
+| API | **FastAPI** | Async Python with native WebSocket support pushes live updates every 10 s, in the same language as the pipeline. |
+| Live dashboard | **Next.js + React + TypeScript + D3 + Tailwind** | D3 renders the custom seating heatmap. React handles live re-rendering. TypeScript catches data-shape bugs. |
+| Analyst app | **Streamlit** | Fastest way to put ML results and a chat UI in front of analysts, in Python. |
+| Text-to-SQL | **Ollama + Mistral 7B (local)** | Fan and sales data never leave the machine, with no API cost or rate limits. Runs on an 8 GB laptop. |
+| SQL safety | **sqlglot** | Parses the generated SQL before execution: SELECT only, and known tables and columns only. Blocks injection and hallucinated columns. |
+| Churn model | **XGBoost + TreeSHAP** | Gradient-boosted trees are strong on tabular features. Exact SHAP values explain each fan's risk to the retention team. |
+| Demand forecast | **Prophet** | Handles the in-game time pattern plus external regressors (game phase, temperature, score, crowd). The log model beat a naive baseline (`ml/`). |
+| Infrastructure | **Docker Compose** | One command brings up Kafka, ZooKeeper, Redis and ClickHouse with memory caps for an 8 GB machine. |
+| Benchmark baseline | **PostgreSQL** | Row-store reference for the ClickHouse comparison (`--profile benchmark`). |
+| CI | **GitHub Actions + pytest + ruff** | 32 tests and lint on every PR. |
 
 ## How to run
 Prerequisites: Docker Desktop, Node 18+, Ollama with `mistral` (for the RAG chat slow path), and the per-component

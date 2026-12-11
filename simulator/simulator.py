@@ -18,37 +18,100 @@ def delivery_report(err, msg):
     else:
         print(f"Message delivered to {msg.topic()} partition {msg.partition()}")
 
-def generate_pos_event():
+# ── Live game ────────────────────────────────────────────────────────────────────────────────
+# The live feed is "tonight's game" from the same generative model as the 30-game history
+# (stadium_model.py): the season is replayed in memory, so the same surviving fans, sections and
+# team form carry over. One 2-second tick = one game minute, so a full game (doors to final
+# buzzer) streams in ~8 minutes, then the next game starts. LIVE_SAMPLE thins the events so the
+# row-by-row consumer is not flooded (a real game is ~10x this volume).
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import stadium_model as sm  # noqa: E402
+
+LIVE_SAMPLE = 0.1
+GAME_MINUTES = range(-75, 164)
+_rng = random.Random()
+print("Replaying the simulated season to load fan state...")
+_, _games, _, FANS, _results = sm.simulate(random.Random(sm.SEED), keep_events=False)
+_game_number = len(_games)
+
+
+class LiveGame:
+    def __init__(self):
+        global _game_number
+        _game_number += 1
+        self.number = _game_number
+        form = sum(_results[-5:]) / 5
+        self.game = sm.Game(self.number, datetime.now(), _rng, form)
+        active = [f for f in FANS if f.churned_after is None]
+        self.attending = [f for f in active if _rng.random() < sm.attend_probability(f, self.game)]
+        self.by_section = {s: 0 for s in SECTIONS}
+        self.scans, self.purchases = [], []
+        for f in self.attending:
+            self.by_section[f.home_section] += 1
+            if _rng.random() < LIVE_SAMPLE:
+                self.scans.append((_rng.triangular(-75, 20, -25), f))
+            for m in sm.purchase_minutes(_rng, sm.n_purchases(_rng, f, self.game)):
+                if _rng.random() < LIVE_SAMPLE:
+                    self.purchases.append((m, f))
+        self.scans.sort(key=lambda x: x[0])
+        self.purchases.sort(key=lambda x: x[0])
+        self.minute = GAME_MINUTES.start
+        print(f"=== Game {self.number}: {len(self.attending)} fans expected, {self.game.temperature}F "
+              f"{self.game.condition}, home form {form:.0%} ===")
+
+    def due(self, events):
+        out = []
+        while events and events[0][0] < self.minute + 1:
+            out.append(events.pop(0)[1])
+        return out
+
+
+_live = None
+
+
+def live_game():
+    global _live
+    if _live is None or _live.minute >= GAME_MINUTES.stop:
+        _live = LiveGame()
+    return _live
+
+
+def generate_pos_event(fan=None):
+    g = live_game()
+    fan = fan or _rng.choice(g.attending)
+    item = sm.choose_item(_rng, fan, g.game, max(g.minute, -60))
+    stand = sm.stand_for_section(fan.home_section) if _rng.random() < 0.8 else _rng.choice(sm.STANDS)
     return {
         "event_id": fake.uuid4(),
         "event_type": "pos_transaction",
         "timestamp": datetime.now().isoformat(),
-        "fan_id": random.randint(1000, 9999),
-        "section": random.randint(101, 148),
-        "stand_id": random.choice(["A1", "B2", "C1", "D3", "E2"]),
-        "item": random.choice(["beer", "hot dog", "nachos", "soda", "pretzel"]),
-        "quantity": random.randint(1, 4),
-        "price": round(random.uniform(4.50, 14.00), 2),
-        "payment_method": random.choice(["card", "cash", "app"])
+        "fan_id": fan.fan_id,
+        "section": fan.home_section,
+        "stand_id": stand,
+        "item": item,
+        "quantity": 1 + (_rng.random() < (0.45 if item == "beer" else 0.2)) + (_rng.random() < 0.08),
+        "price": sm.price_of(item, _rng),
+        "payment_method": _rng.choice(sm.PAYMENT)
     }
 
-def generate_gate_scan_event():
+def generate_gate_scan_event(fan=None):
+    g = live_game()
+    fan = fan or _rng.choice(g.attending)
     return {
         "event_id": fake.uuid4(),
         "event_type": "gate_scan",
         "timestamp": datetime.now().isoformat(),
-        "fan_id": random.randint(1000, 9999),
-        "gate": random.choice(["Gate A", "Gate B", "Gate C", "Gate D"]),
-        "section_assigned": random.randint(101, 148),
-        "ticket_type": random.choice(["season", "single", "group"]),
-        "entry_status": random.choice(["valid", "valid", "valid", "invalid"])
+        "fan_id": fan.fan_id,
+        "gate": sm.gate_for_section(fan.home_section),
+        "section_assigned": fan.home_section,
+        "ticket_type": fan.ticket_type,
+        "entry_status": "valid" if _rng.random() < 0.97 else "invalid"
     }
 
-SECTIONS = list(range(101, 149))
-SECTION_CAPACITY = 200
+SECTIONS = sm.SECTIONS
+SECTION_CAPACITY = sm.SECTION_CAPACITY
 SECTIONS_PER_TICK = 6  # 48 sections / 6 = every section refreshed every ~16s, inside the 60s Redis TTL
-# Each section drifts from its last value instead of jumping randomly, so the live heatmap looks realistic.
-_section_density = {s: random.uniform(15, 92) for s in SECTIONS}  # a few hot sections, like a real game
 _next_section = 0
 
 
@@ -57,27 +120,31 @@ def generate_section_occupancy_event(section=None):
     if section is None:
         section = SECTIONS[_next_section % len(SECTIONS)]
         _next_section += 1
-    density = min(100.0, max(0.0, _section_density[section] + random.uniform(-6, 6)))
-    _section_density[section] = density
+    g = live_game()
+    # before tip-off the bowl fills up along the gate-arrival curve; then the phase presence applies
+    filled = min(1.0, max(0.05, (g.minute + 75) / 75)) if g.minute < 0 else 1.0
+    presence = sm.PHASE_PRESENCE.get(sm.phase_of(g.minute), 0.5) if g.minute >= 0 else filled
+    count = min(SECTION_CAPACITY, round(g.by_section[section] * presence * _rng.uniform(0.95, 1.02)))
     return {
         "event_id": fake.uuid4(),
         "event_type": "section_occupancy",
         "timestamp": datetime.now().isoformat(),
         "section": section,
         "capacity": SECTION_CAPACITY,
-        "current_count": round(density * SECTION_CAPACITY / 100),
-        "density_pct": round(density, 1)
+        "current_count": count,
+        "density_pct": round(100 * count / SECTION_CAPACITY, 1)
     }
 
 def generate_weather_event():
+    g = live_game().game
     return {
         "event_id": fake.uuid4(),
         "event_type": "weather",
         "timestamp": datetime.now().isoformat(),
-        "temperature_f": round(random.uniform(35, 95), 1),
-        "humidity_pct": round(random.uniform(20, 90), 1),
-        "condition": random.choice(["clear", "cloudy", "rainy", "windy"]),
-        "wind_mph": round(random.uniform(0, 25), 1)
+        "temperature_f": round(g.temperature + _rng.gauss(0, 0.8), 1),
+        "humidity_pct": g.humidity,
+        "condition": g.condition,
+        "wind_mph": g.wind
     }
 
 def generate_city_event():
@@ -153,49 +220,40 @@ def main():
     duplicates_sent = 0
     late_arrivals_sent = 0
 
+    tick = 0
     while True:
         try:
-            pos_event = generate_pos_event()
-            send_event('pos-transactions', pos_event)
-            events_sent += 1
-            print(f"[POS] Fan {pos_event['fan_id']} bought "
-                  f"{pos_event['quantity']} {pos_event['item']} "
-                  f"at stand {pos_event['stand_id']} "
-                  f"for ${pos_event['price']} "
-                  f"at {pos_event['timestamp']}")
+            g = live_game()
+            for fan in g.due(g.scans):
+                gate_event = generate_gate_scan_event(fan)
+                send_event('gate-scans', gate_event)
+                events_sent += 1
+                print(f"[GATE] Fan {gate_event['fan_id']} entered through {gate_event['gate']} "
+                      f"with {gate_event['ticket_type']} ticket status: {gate_event['entry_status']}")
 
-            gate_event = generate_gate_scan_event()
-            send_event('gate-scans', gate_event)
-            events_sent += 1
-            print(f"[GATE] Fan {gate_event['fan_id']} entered "
-                  f"through {gate_event['gate']} "
-                  f"with {gate_event['ticket_type']} ticket "
-                  f"status: {gate_event['entry_status']}")
+            for fan in g.due(g.purchases):
+                pos_event = generate_pos_event(fan)
+                send_event('pos-transactions', pos_event)
+                events_sent += 1
+                print(f"[POS] Fan {pos_event['fan_id']} bought {pos_event['quantity']} {pos_event['item']} "
+                      f"at stand {pos_event['stand_id']} for ${pos_event['price']}")
 
             for _ in range(SECTIONS_PER_TICK):
                 occupancy_event = generate_section_occupancy_event()
                 send_event('section-occupancy', occupancy_event)
                 events_sent += 1
-                print(f"[OCC] Section {occupancy_event['section']} "
-                      f"at {occupancy_event['density_pct']}% capacity "
-                      f"({occupancy_event['current_count']}/{SECTION_CAPACITY} fans)")
 
-            weather_event = generate_weather_event()
-            send_event('weather', weather_event)
-            events_sent += 1
-            print(f"[WTHR] {weather_event['condition'].upper()} "
-                  f"{weather_event['temperature_f']}F "
-                  f"wind {weather_event['wind_mph']}mph")
+            if tick % 10 == 0:
+                weather_event = generate_weather_event()
+                send_event('weather', weather_event)
+                city_event = generate_city_event()
+                send_event('city-events', city_event)
+                events_sent += 2
 
-            city_event = generate_city_event()
-            send_event('city-events', city_event)
-            events_sent += 1
-            print(f"[CITY] Nearby: {city_event['event_name']} "
-                  f"({city_event['distance_miles']} miles away)")
-
-            print(f"--- Total events sent: {events_sent} ---")
-            print()
-
+            print(f"--- game {g.number} minute {g.minute:+d} ({"doors open" if g.minute < -60 else sm.phase_of(g.minute)}), "
+                  f"score {g.game.diff_at(g.minute):+d}, total events sent: {events_sent} ---")
+            g.minute += 1
+            tick += 1
             time.sleep(2)
 
         except KeyboardInterrupt:

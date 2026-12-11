@@ -1,0 +1,19 @@
+{
+  "mape_naive": 28.4599498147576,
+  "mape_v1": 47.42663154200042,
+  "mape_best": 19.32181209517185,
+  "best_config": "v6_log_slots",
+  "validation": {
+    "naive": 26.751825865570495,
+    "v1": 56.586884667876994,
+    "v2_additive": 42.421767697143956,
+    "v2_multiplicative": 41.255870691228274,
+    "v3_multiplicative_crowd": 38.86982573393076,
+    "v4_multiplicative_slots": 35.758244075332826,
+    "v5_flat_slots": 34.17631261569994,
+    "v6_log_slots": 21.096690414197635
+  },
+  "n_test_buckets": 690,
+  "test_games": "25-30",
+  "evaluated_at": "2026-12-11T07:47:04"
+}

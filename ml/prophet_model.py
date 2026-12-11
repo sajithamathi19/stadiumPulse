@@ -1,321 +1,200 @@
-# prophet_forecast.py
-# Language: Python
-# What this file does:
-#   1. Reads historical sales data from ClickHouse Gold layer
-#   2. Trains a Prophet model for each concession stand
-#   3. Predicts demand for the next 10 minutes
-#   4. Writes predictions back to ClickHouse
-#   5. Sets a Redis alert if stockout is predicted
+# prophet_model.py
+# Concession demand forecast per stand, per 10-minute bucket, with an honest held-out evaluation.
+#
+#   Data     : units sold per stand per 10-minute bucket, joined with game context (phase, temperature, score)
+#   Split    : train on games 1-24, test on games 25-30 (later games, never seen in training)
+#   Compared : seasonal naive  - same bucket of the previous game
+#              Prophet v1      - time-of-night seasonality only
+#              Prophet v2      - plus regressors: game phase, temperature, score differential, "losing by > 5"
+#   Metric   : MAPE over every stand x bucket in the test games (buckets with 0 units are skipped)
+#   Output   : measured metrics -> model_metrics + ml/metrics/prophet.json;
+#              next-game forecasts per stand -> prophet_forecasts; Redis stockout alert for the next bucket
+#
+# Run: ml/venv/bin/python ml/prophet_model.py
 
-# ─────────────────────────────────────────
-# IMPORTS — what each library does
-# ─────────────────────────────────────────
+import json
+import logging
+from datetime import datetime, timedelta
+from pathlib import Path
 
-import pandas as pd                          # data manipulation — rows and columns
-from prophet import Prophet                  # Facebook's time series forecasting model
-from clickhouse_driver import Client         # connects to ClickHouse database
-import redis                                 # connects to Redis for alerts
-import json                                  # converts Python dicts to JSON strings
-import logging                               # prints structured logs
-from datetime import datetime, timedelta     # date and time calculations
+import numpy as np
+import pandas as pd
+from clickhouse_driver import Client
+from prophet import Prophet
 
-# ─────────────────────────────────────────
-# SETUP — logging and connections
-# ─────────────────────────────────────────
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s %(levelname)s %(message)s'
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.getLogger("cmdstanpy").setLevel(logging.WARNING)
+logging.getLogger("prophet").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
+clickhouse = Client(host="localhost", port=9000, database="stadiumdb")
 
-# Connect to ClickHouse
-# This is the same connection your consumer uses
-clickhouse = Client(
-    host='localhost',
-    port=9000,
-    database='stadiumdb'
-)
-
-# Connect to Redis
-# This is where we write stockout alerts
-# The React dashboard reads these alerts
-redis_client = redis.Redis(
-    host='localhost',
-    port=6379,
-    decode_responses=True                    # returns strings not bytes
-)
-
-# These are your 5 concession stands
 STANDS = ["A1", "B2", "C1", "D3", "E2"]
+TEST_GAMES = (25, 30)
+PHASES = ["pregame", "q1", "q2", "halftime", "q3", "q4"]
+REGRESSORS = [f"ph_{p}" for p in PHASES[1:]] + ["temperature_f", "score_diff", "losing"]
+# candidates, chosen on the validation games only; the test games are scored once with the winner
+CANDIDATES = {"v2_additive": ("additive", REGRESSORS),
+              "v2_multiplicative": ("multiplicative", REGRESSORS),
+              "v3_multiplicative_crowd": ("multiplicative", REGRESSORS + ["in_building"])}
+SLOTS = [f"slot_{m}" for m in range(-50, 170, 10)]   # one per 10-minute bucket of a game (first slot = baseline)
+CANDIDATES["v4_multiplicative_slots"] = ("multiplicative", SLOTS + ["temperature_f", "score_diff", "losing", "in_building"])
+CANDIDATES["v5_flat_slots"] = ("multiplicative", CANDIDATES["v4_multiplicative_slots"][1], "flat")
+# log(units) turns "crowd x slot share x temperature" into a sum Prophet can fit; prev-game attendance sets the scale
+CANDIDATES["v6_log_slots"] = ("additive", SLOTS + ["temperature_f", "score_diff", "losing", "log_prev_attendance"], "flat", "log")
+VALID_GAMES = (19, 24)
 
-# ─────────────────────────────────────────
-# STEP 1 — Read historical data from Gold layer
-# ─────────────────────────────────────────
 
-def get_stand_history(stand_id):
-    """
-    Reads hourly sales history for one stand from the Gold layer.
-    Prophet needs at least 2 data points to train.
-    We read the last 24 hours of data.
-    
-    Returns a pandas DataFrame with two columns:
-    - ds: the timestamp (Prophet always expects this column name)
-    - y:  the value to forecast (Prophet always expects this column name)
-    """
-    
-    logger.info(f"Reading history for stand {stand_id}")
-    
-    # Query the Gold table we built with dbt
-    # gold_stand_hour has one row per stand per hour
-    query = """
-        SELECT 
-            hour_bucket AS ds,
-            total_units_sold AS y
-        FROM stadiumdb.gold_stand_hour
-        WHERE stand_id = %(stand_id)s
-        ORDER BY hour_bucket ASC
-    """
-    
-    # Execute query and get results
-    result = clickhouse.execute(
-        query,
-        {'stand_id': stand_id},
-        with_column_types=True               # returns column names too
-    )
-    
-    rows = result[0]                         # actual data rows
-    columns = [col[0] for col in result[1]] # column names
-    
-    # Convert to pandas DataFrame
-    # DataFrame is like an Excel spreadsheet in Python
-    df = pd.DataFrame(rows, columns=columns)
-    
-    logger.info(f"Stand {stand_id}: got {len(df)} hours of history")
-    
+def q(sql, params=None):
+    rows, cols = clickhouse.execute(sql, params or {}, with_column_types=True)
+    return pd.DataFrame(rows, columns=[c[0] for c in cols])
+
+
+def create_tables():
+    clickhouse.execute("""CREATE TABLE IF NOT EXISTS prophet_forecasts (stand_id String, predicted_units Float32,
+        lower_bound Float32, upper_bound Float32, forecast_time DateTime64(6), created_at DateTime64(6) DEFAULT now())
+        ENGINE = MergeTree ORDER BY (stand_id, forecast_time)""")
+    clickhouse.execute("""CREATE TABLE IF NOT EXISTS model_metrics (model String, metric String, value Float64,
+        detail String, evaluated_at DateTime) ENGINE = MergeTree ORDER BY (model, metric, evaluated_at)""")
+
+
+def add_features(df):
+    for p in PHASES[1:]:
+        df[f"ph_{p}"] = (df.phase == p).astype(float)
+    df["losing"] = (df.score_diff < -5).astype(float)
+    for m in range(-50, 170, 10):
+        df[f"slot_{m}"] = (df.minute == m).astype(float)
+    df["score_diff"] = df.score_diff.astype(float)
+    df["temperature_f"] = df.temperature_f.astype(float)
+    if "in_building" in df:
+        df["in_building"] = df.in_building.astype(float)
     return df
 
-# ─────────────────────────────────────────
-# STEP 2 — Train Prophet and make forecast
-# ─────────────────────────────────────────
 
-def forecast_stand(stand_id, df):
-    """
-    Trains a Prophet model on historical data and forecasts
-    the next 10 minutes of demand for this stand.
-    
-    Prophet works like this:
-    - You give it historical data (ds=timestamp, y=value)
-    - It learns the patterns (halftime spike, quarter patterns)
-    - It predicts future values with confidence intervals
-    
-    Returns the forecasted units for the next 10 minutes.
-    """
-    
-    # Need at least 2 rows to train
-    if len(df) < 2:
-        logger.warning(f"Stand {stand_id}: not enough data to forecast")
-        return None
-    
-    logger.info(f"Training Prophet for stand {stand_id}...")
-    
-    # Create Prophet model
-    # daily_seasonality=False because a game is not a full day
-    # weekly_seasonality=False because we care about within-game patterns
-    model = Prophet(
-        daily_seasonality=False,
-        weekly_seasonality=False,
-        yearly_seasonality=False,
-        changepoint_prior_scale=0.1,         # how flexible the trend line is
-        interval_width=0.95                  # 95% confidence interval
-    )
-    
-    # Train the model on historical data
-    # fit() = "learn the patterns from this data"
-    model.fit(df)
-    
-    # Create a future DataFrame for the next 10 minutes
-    # make_future_dataframe adds future timestamps to predict
-    future = model.make_future_dataframe(
-        periods=1,                           # 1 period ahead
-        freq='10min'                         # each period = 10 minutes
-    )
-    
-    # Generate the forecast
-    # predict() = "what do you think will happen in the future?"
-    forecast = model.predict(future)
-    
-    # Get the last row — that's our 10-minute-ahead prediction
-    next_prediction = forecast.iloc[-1]
-    
-    predicted_units = max(0, round(next_prediction['yhat']))      # predicted value
-    lower_bound = max(0, round(next_prediction['yhat_lower']))    # lower estimate
-    upper_bound = max(0, round(next_prediction['yhat_upper']))    # upper estimate
-    
-    logger.info(f"Stand {stand_id}: predicted {predicted_units} units "
-               f"(range: {lower_bound} to {upper_bound})")
-    
-    return {
-        'stand_id': stand_id,
-        'predicted_units': predicted_units,
-        'lower_bound': lower_bound,
-        'upper_bound': upper_bound,
-        'forecast_time': datetime.now().isoformat()
-    }
+def load_history():
+    sales = q("""SELECT stand_id, toStartOfTenMinutes(timestamp) AS bucket, toFloat64(sum(quantity)) AS y
+                 FROM pos_transactions WHERE is_duplicate = 0 GROUP BY stand_id, bucket""")
+    ctx = q("SELECT game_id, bucket, minute, phase, score_diff, temperature_f FROM game_context")
+    att = q("SELECT game_id + 1 AS game_id, log(attendance) AS log_prev_attendance FROM games")
+    ctx = ctx.merge(att, on="game_id", how="left")
+    ctx["log_prev_attendance"] = ctx.log_prev_attendance.fillna(ctx.log_prev_attendance.median())
+    # fans in the building at the start of each bucket (cumulative valid gate scans): known live, at forecast time
+    scans = q("""SELECT toDate(timestamp) AS d, toStartOfTenMinutes(timestamp) AS bucket, count() AS n
+                 FROM gate_scans WHERE entry_status = 'valid' GROUP BY d, bucket ORDER BY bucket""")
+    scans["in_building"] = scans.groupby("d").n.cumsum() - scans.n
+    ctx["d"] = ctx.bucket.dt.date
+    scans["d"] = pd.to_datetime(scans.d).dt.date
+    ctx = pd.merge_asof(ctx.sort_values("bucket"), scans[["bucket", "d", "in_building"]].sort_values("bucket"),
+                        on="bucket", by="d", direction="backward").fillna({"in_building": 0})
+    grid = ctx.merge(pd.DataFrame({"stand_id": STANDS}), how="cross")          # every stand x bucket, zeros kept
+    df = grid.merge(sales, on=["stand_id", "bucket"], how="left").fillna({"y": 0.0})
+    df = add_features(df).rename(columns={"bucket": "ds"}).sort_values(["stand_id", "ds"])
+    logger.info(f"{len(df)} stand x 10-minute buckets over {df.game_id.nunique()} games")
+    return df
 
-# ─────────────────────────────────────────
-# STEP 3 — Check for stockout risk
-# ─────────────────────────────────────────
 
-def check_stockout_risk(forecast, stand_id):
-    """
-    Compares the forecast against simulated inventory levels.
-    In a real stadium this would read from an inventory system.
-    Here we simulate inventory levels in Redis.
-    
-    If predicted demand > 80% of current inventory → ALERT
-    """
-    
-    if forecast is None:
-        return
-    
-    # Read current inventory from Redis
-    # In Circle 1 your consumer writes stand sales to Redis
-    # We use that to estimate remaining inventory
-    stand_key = f"stand:{stand_id}:live"
-    stand_data = redis_client.get(stand_key)
-    
-    if not stand_data:
-        logger.warning(f"No Redis data for stand {stand_id}")
-        return
-    
-    stand_info = json.loads(stand_data)
-    
-    # Simulate inventory: assume each stand starts with 200 units
-    # and subtract what's been sold so far
-    # In a real system this comes from an inventory management system
-    starting_inventory = 200
-    total_sales = stand_info.get('total_sales', 0)
-    avg_price = 8.0                          # average item price
-    units_sold = total_sales / avg_price     # estimate units sold from revenue
-    remaining_inventory = max(0, starting_inventory - units_sold)
-    
-    predicted_units = forecast['predicted_units']
-    
-    # STOCKOUT ALERT LOGIC
-    # If we predict selling more than 80% of what's left → alert
-    if remaining_inventory > 0:
-        demand_ratio = predicted_units / remaining_inventory
-    else:
-        demand_ratio = 1.0                   # no inventory = definite stockout
-    
-    if demand_ratio >= 0.8:
-        # Write alert to Redis
-        # FastAPI reads this and turns the dashboard red
-        alert_key = f"alert:stockout:{stand_id}"
-        alert_data = {
-            'stand_id': stand_id,
-            'predicted_units': predicted_units,
-            'remaining_inventory': round(remaining_inventory),
-            'demand_ratio': round(demand_ratio, 2),
-            'message': f"Stand {stand_id} may run out in ~10 minutes!",
-            'timestamp': datetime.now().isoformat()
-        }
-        redis_client.setex(alert_key, 600, json.dumps(alert_data))  # TTL 10 min
-        logger.warning(f"STOCKOUT ALERT: Stand {stand_id} "
-                      f"predicted {predicted_units} units, "
-                      f"only {round(remaining_inventory)} remaining!")
-    else:
-        logger.info(f"Stand {stand_id}: inventory OK "
-                   f"({round(remaining_inventory)} remaining, "
-                   f"predicted {predicted_units} demand)")
+class LogProphet:
+    """Fits Prophet on log1p(y) and back-transforms predictions."""
+    def __init__(self, model):
+        self.m = model
 
-# ─────────────────────────────────────────
-# STEP 4 — Write forecast to ClickHouse
-# ─────────────────────────────────────────
+    def predict(self, df):
+        f = self.m.predict(df)
+        for c in ("yhat", "yhat_lower", "yhat_upper"):
+            f[c] = np.expm1(f[c])
+        return f
 
-def write_forecast_to_clickhouse(forecast):
-    """
-    Writes the forecast result to ClickHouse.
-    Streamlit analyst dashboard reads from here.
-    This creates a permanent record of every prediction.
-    """
-    
-    if forecast is None:
-        return
-    
-    clickhouse.execute(
-        'INSERT INTO prophet_forecasts VALUES',
-        [{
-            'stand_id': forecast['stand_id'],
-            'predicted_units': forecast['predicted_units'],
-            'lower_bound': forecast['lower_bound'],
-            'upper_bound': forecast['upper_bound'],
-            'forecast_time': datetime.now(),
-            'created_at': datetime.now()
-        }]
-    )
-    
-    logger.info(f"Forecast written to ClickHouse for stand {forecast['stand_id']}")
 
-# ─────────────────────────────────────────
-# STEP 5 — Create the ClickHouse table
-# ─────────────────────────────────────────
+def fit(train, regressors, mode="additive", growth="linear", target="raw"):
+    if target == "log":
+        return LogProphet(fit(train.assign(y=np.log1p(train.y)), regressors, mode, growth))
+    m = Prophet(growth=growth, daily_seasonality=False, weekly_seasonality=False, yearly_seasonality=False,
+                changepoint_prior_scale=0.05, interval_width=0.9, seasonality_mode=mode)
+    # a game always starts at 19:30, so a "time of night" seasonality learns the in-game demand curve
+    if not any(r.startswith("slot_") for r in regressors):   # slot regressors replace the coarse seasonality
+        m.add_seasonality(name="night", period=1, fourier_order=10)
+    for r in regressors:
+        m.add_regressor(r)
+    m.fit(train[["ds", "y"] + regressors])
+    return m
 
-def create_forecast_table():
-    """
-    Creates the prophet_forecasts table in ClickHouse if it doesn't exist.
-    This table stores every prediction we ever make.
-    """
-    
-    clickhouse.execute("""
-        CREATE TABLE IF NOT EXISTS prophet_forecasts (
-            stand_id String,
-            predicted_units Float32,
-            lower_bound Float32,
-            upper_bound Float32,
-            forecast_time DateTime64(6),
-            created_at DateTime64(6) DEFAULT now()
-        ) ENGINE = MergeTree()
-        ORDER BY (stand_id, forecast_time)
-    """)
-    
-    logger.info("prophet_forecasts table ready")
 
-# ─────────────────────────────────────────
-# MAIN — runs everything for all 5 stands
-# ─────────────────────────────────────────
+def mape(y, yhat):
+    mask = y > 0
+    return float(np.mean(np.abs(y[mask] - yhat[mask]) / y[mask]) * 100)
+
+
+def score(df, train_last, eval_games, configs):
+    """MAPE of seasonal naive + each Prophet config, trained on games <= train_last, scored on eval_games."""
+    rows = []
+    for stand in STANDS:
+        s = df[df.stand_id == stand]
+        train = s[s.game_id <= train_last]
+        ev = s[s.game_id.between(*eval_games)].copy()
+        prev = s[["game_id", "minute", "y"]].assign(game_id=lambda d: d.game_id + 1).rename(columns={"y": "naive"})
+        ev = ev.merge(prev, on=["game_id", "minute"], how="left")
+        ev["v1"] = fit(train, []).predict(ev[["ds"]]).yhat.clip(lower=0).values
+        for name, (mode, regs, *growth) in configs.items():
+            ev[name] = fit(train, regs, mode, *growth).predict(ev[["ds"] + regs]).yhat.clip(lower=0).values
+        rows.append(ev)
+    t = pd.concat(rows)
+    return {k: mape(t.y, t[k]) for k in ["naive", "v1", *configs]}, int((t.y > 0).sum())
+
+
+def evaluate(df):
+    val, _ = score(df, VALID_GAMES[0] - 1, VALID_GAMES, CANDIDATES)
+    logger.info("validation MAPE (games %d-%d): %s", *VALID_GAMES, {k: round(v, 1) for k, v in val.items()})
+    best = min(CANDIDATES, key=lambda k: val[k])
+    logger.info(f"selected on validation: {best}")
+    test, n = score(df, TEST_GAMES[0] - 1, TEST_GAMES, {best: CANDIDATES[best]})
+    metrics = {"mape_naive": test["naive"], "mape_v1": test["v1"], "mape_best": test[best], "best_config": best,
+               "validation": val, "n_test_buckets": n, "test_games": f"{TEST_GAMES[0]}-{TEST_GAMES[1]}"}
+    logger.info("held-out TEST MAPE (games %s): seasonal naive %.1f%%, Prophet v1 %.1f%%, %s %.1f%%",
+                metrics["test_games"], test["naive"], test["v1"], best, test[best])
+    return metrics
+
+
+def save_metrics(m):
+    now = datetime.now().replace(microsecond=0)
+    detail = json.dumps({k: m[k] for k in ("n_test_buckets", "test_games", "best_config")})
+    clickhouse.execute("ALTER TABLE model_metrics DELETE WHERE model = 'prophet_demand'")
+    clickhouse.execute("INSERT INTO model_metrics VALUES", [
+        {"model": "prophet_demand", "metric": k, "value": float(m[k]), "detail": detail, "evaluated_at": now}
+        for k in ("mape_naive", "mape_v1", "mape_best")])
+    out = Path(__file__).parent / "metrics"
+    out.mkdir(exist_ok=True)
+    (out / "prophet.json").write_text(json.dumps({**m, "evaluated_at": now.isoformat()}, indent=2))
+
+
+def forecast_next_game(df, best):
+    """Refit v2 on all games and forecast every bucket of the next game (tied score; last game's temperature and crowd curve)."""
+    games = q("SELECT game_id, start_time, temperature_f, attendance FROM games ORDER BY game_id")
+    last = games.iloc[-1]
+    start = pd.Timestamp(last.start_time) + pd.Timedelta(days=3.5)
+    start = start.replace(hour=19, minute=30)
+    template = df[(df.game_id == last.game_id) & (df.stand_id == STANDS[0])][["minute", "phase", "in_building"]]
+    fut = template.assign(ds=[start + pd.Timedelta(minutes=int(mn)) for mn in template.minute],
+                          score_diff=0, temperature_f=float(last.temperature_f),
+                          log_prev_attendance=float(np.log(last.attendance)))
+    fut = add_features(fut)
+    now = datetime.now()
+    clickhouse.execute("TRUNCATE TABLE prophet_forecasts")
+    for stand in STANDS:
+        mode, regs, *growth = CANDIDATES[best]
+        fc = fit(df[df.stand_id == stand], regs, mode, *growth).predict(fut[["ds"] + regs])
+        clickhouse.execute("INSERT INTO prophet_forecasts VALUES", [
+            {"stand_id": stand, "predicted_units": float(max(0, r.yhat)), "lower_bound": float(max(0, r.yhat_lower)),
+             "upper_bound": float(max(0, r.yhat_upper)), "forecast_time": r.ds.to_pydatetime(), "created_at": now}
+            for r in fc.itertuples()])
+        peak = fc.loc[fc.yhat.idxmax()]
+        logger.info(f"stand {stand}: next game peak {peak.yhat:.0f} units at {peak.ds:%H:%M}")
+
 
 def main():
-    """
-    Runs the full Prophet pipeline for all 5 stands.
-    In production this runs every 10 minutes via cron.
-    For now run it manually to see predictions.
-    """
-    
-    logger.info("Prophet forecast pipeline starting...")
-    
-    # Create table if it doesn't exist
-    create_forecast_table()
-    
-    # Run forecast for each stand
-    for stand_id in STANDS:
-        logger.info(f"Processing stand {stand_id}...")
-        
-        # Step 1: get history
-        df = get_stand_history(stand_id)
-        
-        # Step 2: train and forecast
-        forecast = forecast_stand(stand_id, df)
-        
-        # Step 3: check stockout risk
-        check_stockout_risk(forecast, stand_id)
-        
-        # Step 4: write to ClickHouse
-        if forecast:
-            write_forecast_to_clickhouse(forecast)
-    
-    logger.info("Prophet forecast pipeline complete!")
+    create_tables()
+    df = load_history()
+    metrics = evaluate(df)
+    save_metrics(metrics)
+    forecast_next_game(df, metrics["best_config"])
 
 
 if __name__ == "__main__":

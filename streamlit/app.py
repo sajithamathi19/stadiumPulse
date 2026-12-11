@@ -37,6 +37,15 @@ def query_df(sql):
         st.error(f"Query failed: {e}")
         return pd.DataFrame()
 
+def model_metric(model, metric):
+    """Measured metric written by the ml/ evaluation scripts (None if that model has not been evaluated)."""
+    try:
+        r = clickhouse.execute("SELECT value FROM stadiumdb.model_metrics WHERE model = %(m)s AND metric = %(k)s "
+                               "ORDER BY evaluated_at DESC LIMIT 1", {"m": model, "k": metric})
+        return r[0][0] if r else None
+    except Exception:
+        return None
+
 def run_query(sql):
     try:
         result = clickhouse.execute(sql.strip(), with_column_types=True)
@@ -46,66 +55,7 @@ def run_query(sql):
     except Exception as e:
         return None, str(e)
 
-KNOWN_SCHEMA = {
-    'gold_stand_hour': ['stand_id', 'hour_bucket', 'total_revenue', 'total_units_sold', 'unique_fans', 'avg_transaction_value', 'top_item', 'dbt_updated_at'],
-    'gold_section_hour': ['section', 'hour_bucket', 'avg_density_pct', 'peak_density_pct', 'min_density_pct', 'avg_fan_count', 'peak_fan_count', 'dominant_density', 'high_density_count', 'dbt_updated_at'],
-    'churn_scores': ['fan_id', 'churn_probability', 'risk_level', 'games_attended', 'avg_spend', 'section_zone', 'scored_at'],
-    'churn_shap_values': ['fan_id', 'feature_name', 'shap_value', 'scored_at'],
-    'pos_transactions': ['event_id', 'fan_id', 'section', 'stand_id', 'item', 'quantity', 'price', 'payment_method', 'timestamp', 'processing_time', 'is_duplicate', 'is_late_arrival'],
-    'gate_scans': ['event_id', 'fan_id', 'gate', 'section_assigned', 'ticket_type', 'entry_status', 'timestamp', 'processing_time', 'is_duplicate', 'is_late_arrival'],
-    'weather_events': ['event_id', 'temperature_f', 'humidity_pct', 'condition', 'wind_mph', 'timestamp', 'processing_time', 'is_duplicate', 'is_late_arrival'],
-    'prophet_forecasts': ['stand_id', 'predicted_units', 'lower_bound', 'upper_bound', 'forecast_time', 'created_at'],
-}
-
-def validate_sql(sql):
-    sql_upper = sql.strip().upper()
-    if not sql_upper.startswith('SELECT'):
-        return False, "Only SELECT queries allowed. Injection attempt blocked."
-    try:
-        parsed = sqlglot.parse_one(sql, dialect='clickhouse')
-        tables = [t.name.lower() for t in parsed.find_all(sqlglot.exp.Table)]
-        for table in tables:
-            if table and table not in KNOWN_SCHEMA:
-                return False, f"Unknown table '{table}'. Hallucination blocked."
-        columns = [c.name.lower() for c in parsed.find_all(sqlglot.exp.Column) if c.name]
-        all_known = set()
-        for cols in KNOWN_SCHEMA.values():
-            all_known.update([c.lower() for c in cols])
-        sql_functions = {'count', 'sum', 'avg', 'max', 'min', 'round', 'distinct',
-                        'now', 'todate', 'todatetime', 'tostartofahour', 'datediff', 'topk', 'abs'}
-        for col in columns:
-            if col not in all_known and col not in sql_functions:
-                return False, f"Unknown column '{col}'. Hallucination blocked."
-        return True, None
-    except Exception as e:
-        return False, f"SQL parse error: {e}"
-
-KEYWORD_PAIRS = {
-    "which stand has highest sales": "SELECT stand_id, round(sum(total_revenue), 2) as total_revenue FROM stadiumdb.gold_stand_hour GROUP BY stand_id ORDER BY total_revenue DESC LIMIT 1",
-    "top selling stand": "SELECT stand_id, round(sum(total_revenue), 2) as total_revenue FROM stadiumdb.gold_stand_hour GROUP BY stand_id ORDER BY total_revenue DESC LIMIT 1",
-    "most crowded section": "SELECT section, round(avg(avg_density_pct), 1) as avg_density FROM stadiumdb.gold_section_hour GROUP BY section ORDER BY avg_density DESC LIMIT 5",
-    "which section is most crowded": "SELECT section, round(avg(avg_density_pct), 1) as avg_density FROM stadiumdb.gold_section_hour GROUP BY section ORDER BY avg_density DESC LIMIT 5",
-    "high risk fans": "SELECT fan_id, round(churn_probability * 100, 1) as churn_pct, section_zone FROM stadiumdb.churn_scores WHERE risk_level = 'high' ORDER BY churn_probability DESC LIMIT 10",
-    "fans likely to churn": "SELECT fan_id, round(churn_probability * 100, 1) as churn_pct, section_zone FROM stadiumdb.churn_scores WHERE risk_level = 'high' ORDER BY churn_probability DESC LIMIT 10",
-    "churn risk": "SELECT risk_level, count(*) as count FROM stadiumdb.churn_scores GROUP BY risk_level ORDER BY count DESC",
-    "total revenue": "SELECT round(sum(total_revenue), 2) as total_revenue FROM stadiumdb.gold_stand_hour",
-    "best selling item": "SELECT item, sum(quantity) as total_units FROM stadiumdb.pos_transactions GROUP BY item ORDER BY total_units DESC LIMIT 5",
-    "most popular item": "SELECT item, sum(quantity) as total_units FROM stadiumdb.pos_transactions GROUP BY item ORDER BY total_units DESC LIMIT 5",
-    "busiest gate": "SELECT gate, count(*) as entries FROM stadiumdb.gate_scans WHERE entry_status = 'valid' GROUP BY gate ORDER BY entries DESC LIMIT 1",
-    "how many fans": "SELECT count(DISTINCT fan_id) as unique_fans FROM stadiumdb.gate_scans",
-    "total fans": "SELECT count(DISTINCT fan_id) as unique_fans FROM stadiumdb.gate_scans",
-    "season ticket holders": "SELECT count(DISTINCT fan_id) as season_holders FROM stadiumdb.gate_scans WHERE ticket_type = 'season'",
-    "current weather": "SELECT condition, temperature_f, humidity_pct, wind_mph FROM stadiumdb.weather_events ORDER BY timestamp DESC LIMIT 1",
-    "stand forecast": "SELECT stand_id, round(predicted_units, 0) as predicted_units, forecast_time FROM stadiumdb.prophet_forecasts ORDER BY forecast_time DESC LIMIT 5",
-    "stockout prediction": "SELECT stand_id, round(predicted_units, 0) as predicted_units, forecast_time FROM stadiumdb.prophet_forecasts ORDER BY forecast_time DESC LIMIT 5",
-}
-
-def keyword_match(question):
-    question_lower = question.lower().strip()
-    for keyword, sql in KEYWORD_PAIRS.items():
-        if keyword in question_lower:
-            return sql
-    return None
+from rag_sql import KEYWORD_PAIRS, KNOWN_SCHEMA, keyword_match, validate_sql, generate_sql  # noqa: E402
 
 with st.sidebar:
     st.title("🏟️ StadiumPulse")
@@ -144,7 +94,11 @@ tab1, tab2, tab3, tab4 = st.tabs([
 
 with tab1:
     st.header("Season Ticket Churn Risk")
-    st.caption("XGBoost model — AUC 0.83 — scored 60 days before renewal deadline")
+    _auc, _base = model_metric("xgboost_churn", "auc"), model_metric("xgboost_churn", "baseline_auc")
+    _p, _r = model_metric("xgboost_churn", "precision"), model_metric("xgboost_churn", "recall")
+    st.caption(f"XGBoost model — held-out AUC {_auc:.3f} (attendance-only baseline {_base:.3f}), "
+               f"precision {_p:.2f}, recall {_r:.2f} — trained on games 1-20, label = no-show in games 24-30 "
+               "(simulated season)" if _auc is not None else "XGBoost model — not evaluated yet (run ml/xgboost_churn.py)")
     col1, col2, col3, col4 = st.columns(4)
     total_fans = query_df("SELECT count(DISTINCT fan_id) as n FROM stadiumdb.churn_scores")
     high_risk = query_df("SELECT count(DISTINCT fan_id) as n FROM stadiumdb.churn_scores WHERE risk_level = 'high'")
@@ -227,7 +181,10 @@ with tab1:
 
 with tab2:
     st.header("Concession Demand Forecast")
-    st.caption("Prophet model — MAPE 11.3% — predicts stockouts 10 minutes ahead")
+    _mape, _naive = model_metric("prophet_demand", "mape_best"), model_metric("prophet_demand", "mape_naive")
+    st.caption(f"Prophet model — held-out MAPE {_mape:.1f}% vs {_naive:.1f}% for a last-game baseline, "
+               "10-minute buckets, test games 25-30 (simulated season)" if _mape is not None
+               else "Prophet model — not evaluated yet (run ml/prophet_model.py)")
     st.subheader("Live Stockout Alerts")
     alerts_found = False
     for stand_id in ["A1", "B2", "C1", "D3", "E2"]:
@@ -242,23 +199,18 @@ with tab2:
     if not alerts_found:
         st.success("✅ No stockout alerts — all stands have sufficient inventory")
     st.divider()
-    st.subheader("Latest Forecasts per Stand")
+    st.subheader("Next-Game Forecast per Stand (10-minute buckets)")
     forecasts = query_df("""
-        SELECT stand_id, round(predicted_units, 0) as predicted_units,
-            round(lower_bound, 0) as lower_bound, round(upper_bound, 0) as upper_bound, forecast_time
-        FROM stadiumdb.prophet_forecasts ORDER BY forecast_time DESC LIMIT 5
+        SELECT stand_id, forecast_time, round(predicted_units, 0) as predicted_units,
+            round(lower_bound, 0) as lower_bound, round(upper_bound, 0) as upper_bound
+        FROM stadiumdb.prophet_forecasts ORDER BY stand_id, forecast_time
     """)
     if len(forecasts) > 0:
-        st.dataframe(forecasts, use_container_width=True, hide_index=True)
-        fig = go.Figure()
-        for _, row in forecasts.iterrows():
-            fig.add_trace(go.Bar(name=f"Stand {row['stand_id']}", x=[row['stand_id']],
-                y=[row['predicted_units']],
-                error_y=dict(type='data', symmetric=False,
-                    array=[row['upper_bound'] - row['predicted_units']],
-                    arrayminus=[row['predicted_units'] - row['lower_bound']])))
-        fig.update_layout(title="Predicted Units per Stand (next 10 minutes)", showlegend=False)
+        fig = px.line(forecasts, x='forecast_time', y='predicted_units', color='stand_id', markers=True,
+            title="Predicted units per 10 minutes, next game (halftime peak)")
         st.plotly_chart(fig, use_container_width=True)
+        peaks = forecasts.loc[forecasts.groupby('stand_id').predicted_units.idxmax()]
+        st.dataframe(peaks.rename(columns={'forecast_time': 'peak_bucket'}), use_container_width=True, hide_index=True)
     st.divider()
     st.subheader("Historical Stand Performance")
     stand_perf = query_df("""
@@ -306,7 +258,10 @@ with tab3:
 
 with tab4:
     st.header("RAG Chat — Ask Your Data")
-    st.caption("Hybrid keyword matcher + local Mistral 7B + sqlglot validation — 94% success rate — zero cloud exposure")
+    _acc = model_metric("rag_sql", "execution_accuracy")
+    st.caption("Hybrid keyword matcher + local Mistral 7B + sqlglot validation"
+               + (f" — {_acc:.0f}% execution accuracy on the held-out question set" if _acc is not None else "")
+               + " — zero cloud exposure")
     st.info("💡 Try: 'which stand has highest sales', 'most crowded section', 'high risk fans', 'best selling item'")
 
     if "messages" not in st.session_state:
@@ -349,31 +304,8 @@ with tab4:
                     # SLOW PATH — Mistral + sqlglot validation
                     st.caption("🤖 Slow path — Mistral 7B + sqlglot validation")
                     try:
-                        import ollama
-                        schema_context = """
-You are a SQL expert. Write ClickHouse SQL queries.
-Tables available:
-- stadiumdb.gold_stand_hour: stand_id, hour_bucket, total_revenue, total_units_sold, unique_fans
-- stadiumdb.gold_section_hour: section, hour_bucket, avg_density_pct, peak_density_pct, high_density_count
-- stadiumdb.churn_scores: fan_id, churn_probability, risk_level, games_attended, avg_spend, section_zone
-- stadiumdb.pos_transactions: fan_id, stand_id, item, quantity, price, timestamp
-- stadiumdb.gate_scans: fan_id, gate, section_assigned, ticket_type, entry_status, timestamp
-- stadiumdb.prophet_forecasts: stand_id, predicted_units, lower_bound, upper_bound, forecast_time
-Only write SELECT queries. Only use tables listed above. Return ONLY the SQL query, nothing else.
-"""
-                        # Explicit client timeout: without it the chat spinner hangs forever if the model is slow to load.
-                        # keep_alive / num_ctx keep the model's memory footprint small on an 8 GB laptop.
-                        response_obj = ollama.Client(timeout=120).chat(
-                            model=os.environ.get('SP_LLM_MODEL', 'mistral'),
-                            keep_alive='90s',
-                            options={'temperature': 0, 'num_ctx': 2048},
-                            messages=[
-                                {'role': 'system', 'content': schema_context},
-                                {'role': 'user', 'content': f"Write a SQL query for: {prompt}"}
-                            ]
-                        )
-                        generated_sql = response_obj['message']['content'].strip()
-                        generated_sql = generated_sql.replace('```sql', '').replace('```', '').strip()
+                        import ollama  # ImportError -> friendly message below
+                        generated_sql = generate_sql(prompt, check=lambda s: run_query(s)[1])
 
                         # sqlglot validation — 3 layers of defense
                         is_valid, error_msg = validate_sql(generated_sql)

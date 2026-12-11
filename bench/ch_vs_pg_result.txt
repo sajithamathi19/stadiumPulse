@@ -1,0 +1,10 @@
+1. snapshot: copy pos_transactions into a fixed table (the simulator keeps writing to the live one)
+   rows: 515298
+2. load the identical rows into Postgres
+   rows: 515298
+3. results must match before timing means anything
+   ClickHouse: 755	11909397	1288181	514427
+   Postgres:   755	11909397	1288181	514427
+4. timing (9 runs each, 2 warm-up runs discarded)
+
+RESULT  rows=515298  ClickHouse median=26 ms  Postgres median=410 ms  speedup=15.8x

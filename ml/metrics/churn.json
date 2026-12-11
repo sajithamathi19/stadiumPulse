@@ -1,0 +1,17 @@
+{
+  "auc": 0.9261950257578306,
+  "precision": 0.9263157894736842,
+  "recall": 0.7017543859649122,
+  "cv_auc": 0.923827490351824,
+  "baseline_auc": 0.8998975801397191,
+  "n_train": 6574,
+  "n_test": 2192,
+  "churn_rate": 0.2861054072553046,
+  "best_params": {
+    "learning_rate": 0.03,
+    "max_depth": 4,
+    "min_child_weight": 5,
+    "n_estimators": 150
+  },
+  "evaluated_at": "2026-12-11T07:43:51"
+}

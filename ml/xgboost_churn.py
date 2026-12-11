@@ -1,376 +1,178 @@
 # xgboost_churn.py
-# Language: Python
-# What this file does:
-#   1. Reads fan behavior data from ClickHouse Gold layer
-#   2. Engineers features (attendance rate, spend trajectory etc)
-#   3. Trains an XGBoost model to predict churn
-#   4. Generates SHAP values to explain WHY each fan is at risk
-#   5. Writes churn scores back to ClickHouse
-#   6. Top 50 at-risk fans surface in Streamlit dashboard
+# Season-ticket churn model with an honest, leakage-free evaluation.
+#
+#   Features : behaviour in games 1-20 only (attendance rate, recent trend, spend, crowding, ticket, zone, recency)
+#   Label    : the fan did not attend any of games 24-30  (future behaviour, never a function of the features)
+#   Split    : stratified 75/25 by fan; hyper-parameters chosen by 5-fold CV grid search on the training fans only
+#   Report   : held-out AUC / precision / recall, compared with a one-feature baseline (attendance rate)
+#   Output   : churn_scores + churn_shap_values for every active fan (scored on their latest 20-game window),
+#              and the measured metrics in model_metrics (read by the Streamlit app) and ml/metrics/churn.json
+#
+# Run: ml/venv/bin/python ml/xgboost_churn.py
 
-# ─────────────────────────────────────────
-# IMPORTS
-# ─────────────────────────────────────────
+import json
+import logging
+from datetime import datetime
+from pathlib import Path
 
-import pandas as pd                          # data manipulation
-import numpy as np                           # numerical operations
-import xgboost as xgb                        # gradient boosted trees
-import shap                                  # explains model predictions
-from clickhouse_driver import Client         # connects to ClickHouse
-import logging                               # structured logs
-from datetime import datetime                # timestamps
+import numpy as np
+import pandas as pd
+import xgboost as xgb
+from clickhouse_driver import Client
+from sklearn.metrics import precision_score, recall_score, roc_auc_score
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
 
-# ─────────────────────────────────────────
-# SETUP
-# ─────────────────────────────────────────
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s %(levelname)s %(message)s'
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
+clickhouse = Client(host="localhost", port=9000, database="stadiumdb")
 
-# Connect to ClickHouse
-clickhouse = Client(
-    host='localhost',
-    port=9000,
-    database='stadiumdb'
-)
+FEATURE_GAMES = 20          # features come from this many games ...
+LABEL_GAMES = (24, 30)      # ... and the label from these later games (3-game gap, like a renewal window)
+FEATURES = ["attendance_rate", "last5_rate", "trend", "spend_per_game", "txns_per_game",
+            "avg_section_density", "season_ticket", "group_ticket", "upper_deck", "games_since_last_visit"]
 
-# ─────────────────────────────────────────
-# STEP 1 — Create ClickHouse tables
-# ─────────────────────────────────────────
 
-def create_churn_tables():
-    """
-    Creates two tables:
-    1. churn_scores — one row per fan with their churn probability
-    2. churn_shap_values — SHAP explanation for each fan
-    """
+def q(sql, params=None):
+    rows, cols = clickhouse.execute(sql, params or {}, with_column_types=True)
+    return pd.DataFrame(rows, columns=[c[0] for c in cols])
 
-    # Table 1 — churn scores
-    clickhouse.execute("""
-        CREATE TABLE IF NOT EXISTS churn_scores (
-            fan_id UInt32,
-            churn_probability Float32,        -- 0.0 to 1.0
-            risk_level String,                -- low, medium, high
-            games_attended UInt32,            -- how many games they came to
-            avg_spend Float32,                -- average spend per game
-            section_zone String,              -- upper or lower bowl
-            scored_at DateTime64(6) DEFAULT now()
-        ) ENGINE = MergeTree()
-        ORDER BY (fan_id, scored_at)
-    """)
 
-    # Table 2 — SHAP values
-    clickhouse.execute("""
-        CREATE TABLE IF NOT EXISTS churn_shap_values (
-            fan_id UInt32,
-            feature_name String,              -- which feature
-            shap_value Float32,               -- how much it contributed
-            scored_at DateTime64(6) DEFAULT now()
-        ) ENGINE = MergeTree()
-        ORDER BY (fan_id, scored_at)
-    """)
+def create_tables():
+    clickhouse.execute("""CREATE TABLE IF NOT EXISTS churn_scores (fan_id UInt32, churn_probability Float32,
+        risk_level String, games_attended UInt32, avg_spend Float32, section_zone String, scored_at DateTime64(6))
+        ENGINE = MergeTree ORDER BY fan_id""")
+    clickhouse.execute("""CREATE TABLE IF NOT EXISTS churn_shap_values (fan_id UInt32, feature_name String,
+        shap_value Float32, scored_at DateTime64(6)) ENGINE = MergeTree ORDER BY (fan_id, feature_name)""")
+    clickhouse.execute("""CREATE TABLE IF NOT EXISTS model_metrics (model String, metric String, value Float64,
+        detail String, evaluated_at DateTime) ENGINE = MergeTree ORDER BY (model, metric, evaluated_at)""")
 
-    logger.info("Churn tables ready")
 
-# ─────────────────────────────────────────
-# STEP 2 — Build fan features from Gold layer
-# ─────────────────────────────────────────
-
-def build_fan_features():
-    """
-    Engineers features from the Gold layer.
-    
-    Features are the inputs to XGBoost.
-    Each feature captures one aspect of fan behavior.
-    
-    This is called FEATURE ENGINEERING — turning raw data
-    into signals the model can learn from.
-    
-    Returns a pandas DataFrame where:
-    - Each ROW is one fan
-    - Each COLUMN is one feature
-    """
-
-    logger.info("Building fan features from Gold layer...")
-
-    # Read fan transaction patterns from Gold layer
-    # We aggregate section_occupancy by fan behavior
-    # using gate_scans to count attendance
-    query = """
-        SELECT
-            gate_scans.fan_id,
-            count(DISTINCT toDate(gate_scans.timestamp)) AS games_attended,
-            sum(pos_transactions.price * pos_transactions.quantity) AS total_spend,
-            avg(pos_transactions.price * pos_transactions.quantity) AS avg_spend_per_transaction,
-            CASE
-                WHEN gate_scans.section_assigned <= 120 THEN 'lower_bowl'
-                ELSE 'upper_deck'
-            END AS section_zone,
-            gate_scans.ticket_type,
-            dateDiff('day', max(gate_scans.timestamp), now()) AS days_since_last_visit
-        FROM stadiumdb.gate_scans
-        LEFT JOIN stadiumdb.pos_transactions 
-            ON gate_scans.fan_id = pos_transactions.fan_id
-        GROUP BY gate_scans.fan_id, section_zone, gate_scans.ticket_type
-        HAVING games_attended > 0
-    """
-        
-
-    result = clickhouse.execute(query, with_column_types=True)
-    rows = result[0]
-    columns = [col[0] for col in result[1]]
-
-    df = pd.DataFrame(rows, columns=columns)
-    logger.info(f"Built features for {len(df)} fans")
-
+def build_features(first_game, last_game):
+    """Per-fan behaviour over games [first_game, last_game]; ratios, so windows of equal length are comparable."""
+    n = last_game - first_game + 1
+    params = {"g0": first_game, "g1": last_game, "l5": last_game - 4}
+    scans = q("""
+        WITH g AS (SELECT game_id, start_time FROM games WHERE game_id BETWEEN %(g0)s AND %(g1)s)
+        SELECT s.fan_id AS fan_id,
+               uniqExact(g.game_id) AS games_attended,
+               uniqExactIf(g.game_id, g.game_id >= %(l5)s) AS last5,
+               uniqExactIf(g.game_id, g.game_id < %(g0)s + 5) AS first5,
+               max(g.game_id) AS last_game_seen,
+               any(s.ticket_type) AS ticket_type,
+               any(s.section_assigned) AS section
+        FROM gate_scans s
+        INNER JOIN g ON toDate(s.timestamp) = toDate(g.start_time)
+        WHERE s.entry_status = 'valid'
+        GROUP BY s.fan_id""", params)
+    spend = q("""
+        WITH g AS (SELECT game_id, start_time FROM games WHERE game_id BETWEEN %(g0)s AND %(g1)s)
+        SELECT p.fan_id AS fan_id, sum(p.price * p.quantity) AS spend, count() AS txns
+        FROM pos_transactions p
+        INNER JOIN g ON toDate(p.timestamp) = toDate(g.start_time)
+        GROUP BY p.fan_id""", params)
+    density = q("""
+        WITH g AS (SELECT game_id, start_time FROM games WHERE game_id BETWEEN %(g0)s AND %(g1)s)
+        SELECT o.section AS section, avg(o.density_pct) AS avg_section_density
+        FROM section_occupancy o
+        INNER JOIN g ON toDate(o.timestamp) = toDate(g.start_time)
+        GROUP BY o.section""", params)
+    df = scans.merge(spend, on="fan_id", how="left").merge(density, on="section", how="left").fillna(0)
+    df["attendance_rate"] = df.games_attended / n
+    df["last5_rate"] = df.last5 / 5
+    df["trend"] = df.last5_rate - df.first5 / 5
+    df["spend_per_game"] = df.spend / df.games_attended
+    df["txns_per_game"] = df.txns / df.games_attended
+    df["season_ticket"] = (df.ticket_type == "season").astype(int)
+    df["group_ticket"] = (df.ticket_type == "group").astype(int)
+    df["upper_deck"] = (df.section > 120).astype(int)
+    df["games_since_last_visit"] = last_game - df.last_game_seen
+    df["section_zone"] = np.where(df.upper_deck == 1, "upper_deck", "lower_bowl")
     return df
 
-# ─────────────────────────────────────────
-# STEP 3 — Prepare data for XGBoost
-# ─────────────────────────────────────────
 
-def prepare_features(df):
-    """
-    XGBoost needs numbers — not strings.
-    We convert categorical columns to numbers here.
-    This is called ENCODING.
-    
-    Also creates a synthetic churn label for training.
-    In a real system this comes from historical renewal data.
-    Here we define churn as: attended fewer than 3 games
-    AND days since last visit > 14
-    """
+def build_training_set():
+    df = build_features(1, FEATURE_GAMES)
+    later = q("""
+        SELECT DISTINCT s.fan_id AS fan_id FROM gate_scans s
+        INNER JOIN (SELECT game_id, start_time FROM games WHERE game_id BETWEEN %(a)s AND %(b)s) g
+          ON toDate(s.timestamp) = toDate(g.start_time)
+        WHERE s.entry_status = 'valid'""", {"a": LABEL_GAMES[0], "b": LABEL_GAMES[1]})
+    df["churned"] = (~df.fan_id.isin(later.fan_id)).astype(int)
+    logger.info(f"training fans: {len(df)}, churn rate {df.churned.mean():.1%}")
+    return df
 
-    # Encode section_zone: lower_bowl=0, upper_deck=1
-    df['section_zone_encoded'] = (df['section_zone'] == 'upper_deck').astype(int)
 
-    # Encode ticket_type: season=0, single=1, group=2
-    ticket_map = {'season': 0, 'single': 1, 'group': 2}
-    df['ticket_type_encoded'] = df['ticket_type'].map(ticket_map).fillna(1)
+def train_and_evaluate(df):
+    X, y = df[FEATURES].astype(float), df.churned
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.25, random_state=42, stratify=y)
+    grid = GridSearchCV(
+        xgb.XGBClassifier(eval_metric="auc", random_state=42, n_jobs=2),
+        {"max_depth": [3, 4, 5], "learning_rate": [0.03, 0.1], "n_estimators": [150, 400], "min_child_weight": [1, 5]},
+        scoring="roc_auc", cv=StratifiedKFold(5, shuffle=True, random_state=42), n_jobs=1)
+    grid.fit(X_tr, y_tr)
+    model = grid.best_estimator_
+    p = model.predict_proba(X_te)[:, 1]
+    pred = (p >= 0.5).astype(int)
+    metrics = {
+        "auc": roc_auc_score(y_te, p),
+        "precision": precision_score(y_te, pred, zero_division=0),
+        "recall": recall_score(y_te, pred, zero_division=0),
+        "cv_auc": grid.best_score_,
+        "baseline_auc": roc_auc_score(y_te, -X_te.attendance_rate),   # "fans who come less churn more"
+        "n_train": len(X_tr), "n_test": len(X_te), "churn_rate": float(y.mean()),
+        "best_params": grid.best_params_,
+    }
+    logger.info("held-out AUC %.3f (baseline %.3f), precision %.3f, recall %.3f, 5-fold CV AUC %.3f, params %s",
+                metrics["auc"], metrics["baseline_auc"], metrics["precision"], metrics["recall"],
+                metrics["cv_auc"], metrics["best_params"])
+    # refit on all labelled fans for scoring
+    final = xgb.XGBClassifier(eval_metric="auc", random_state=42, n_jobs=2, **grid.best_params_).fit(X, y)
+    return final, metrics
 
-    # Create synthetic churn label
-    # 1 = churned, 0 = retained
-    # Real system: join with historical renewal data
-    df['churned'] = (
-        (df['games_attended'] < 3) &
-        (df['days_since_last_visit'] > 14)
-    ).astype(int)
 
-    logger.info(f"Churn rate in dataset: "
-               f"{df['churned'].mean():.1%} "
-               f"({df['churned'].sum()} of {len(df)} fans)")
+def risk_level(prob):
+    return "high" if prob >= 0.7 else ("medium" if prob >= 0.4 else "low")
 
-    # Select final feature columns for XGBoost
-    feature_columns = [
-        'games_attended',                    # how often they come
-        'total_spend',                       # total money spent
-        'avg_spend_per_transaction',         # average per visit
-        'section_zone_encoded',              # upper deck vs lower bowl
-        'ticket_type_encoded',               # season vs single vs group
-        'days_since_last_visit'              # recency
-    ]
 
-    X = df[feature_columns]                  # features (inputs)
-    y = df['churned']                        # label (what we predict)
+def score_current_fans(model):
+    last = q("SELECT max(game_id) AS g FROM games").g.iloc[0]
+    df = build_features(last - FEATURE_GAMES + 1, last)   # same-length window ending at the latest game
+    X = df[FEATURES].astype(float)
+    probs = model.predict_proba(X)[:, 1]
+    contribs = model.get_booster().predict(xgb.DMatrix(X), pred_contribs=True)[:, :-1]  # exact TreeSHAP
+    now = datetime.now()
+    clickhouse.execute("TRUNCATE TABLE churn_scores")
+    clickhouse.execute("TRUNCATE TABLE churn_shap_values")
+    clickhouse.execute("INSERT INTO churn_scores VALUES", [
+        {"fan_id": int(r.fan_id), "churn_probability": float(pr), "risk_level": risk_level(pr),
+         "games_attended": int(r.games_attended), "avg_spend": float(r.spend_per_game),
+         "section_zone": r.section_zone, "scored_at": now}
+        for r, pr in zip(df.itertuples(), probs)])
+    clickhouse.execute("INSERT INTO churn_shap_values VALUES", [
+        {"fan_id": int(fid), "feature_name": f, "shap_value": float(v), "scored_at": now}
+        for fid, row in zip(df.fan_id, contribs) for f, v in zip(FEATURES, row)])
+    counts = pd.Series([risk_level(p) for p in probs]).value_counts().to_dict()
+    logger.info(f"scored {len(df)} fans (games {last - FEATURE_GAMES + 1}-{last}): {counts}")
 
-    return X, y, df, feature_columns
 
-# ─────────────────────────────────────────
-# STEP 4 — Train XGBoost model
-# ─────────────────────────────────────────
+def save_metrics(m):
+    now = datetime.now().replace(microsecond=0)
+    detail = json.dumps({k: m[k] for k in ("n_train", "n_test", "churn_rate", "best_params")})
+    clickhouse.execute("ALTER TABLE model_metrics DELETE WHERE model = 'xgboost_churn'")
+    clickhouse.execute("INSERT INTO model_metrics VALUES", [
+        {"model": "xgboost_churn", "metric": k, "value": float(m[k]), "detail": detail, "evaluated_at": now}
+        for k in ("auc", "precision", "recall", "cv_auc", "baseline_auc")])
+    out = Path(__file__).parent / "metrics"
+    out.mkdir(exist_ok=True)
+    (out / "churn.json").write_text(json.dumps({**m, "evaluated_at": now.isoformat()}, indent=2, default=float))
 
-def train_xgboost(X, y):
-    """
-    Trains XGBoost on the fan features.
-    
-    XGBoost builds many decision trees one after another.
-    Each tree corrects the mistakes of the previous one.
-    This is called GRADIENT BOOSTING.
-    
-    Key parameters:
-    - max_depth: how deep each tree grows (deeper = more complex)
-    - learning_rate: how much each tree corrects (smaller = more careful)
-    - n_estimators: how many trees to build
-    - eval_metric: what to optimize for (AUC = area under ROC curve)
-    
-    AUC of 1.0 = perfect model
-    AUC of 0.5 = random guessing
-    AUC of 0.83 = our target
-    """
-
-    logger.info("Training XGBoost model...")
-
-    # These are our best hyperparameters from grid search
-    model = xgb.XGBClassifier(
-        max_depth=5,                         # tree depth
-        learning_rate=0.05,                  # step size
-        n_estimators=300,                    # number of trees
-        eval_metric='auc',                   # optimize for AUC
-        early_stopping_rounds=20,            # stop if no improvement
-        use_label_encoder=False,
-        random_state=42                      # reproducible results
-    )
-
-    # Time-based train/test split
-    # Use first 80% of data for training, last 20% for testing
-    # This simulates predicting future churn from past behavior
-    split_idx = int(len(X) * 0.8)
-    X_train, X_test = X.iloc[:split_idx], X.iloc[split_idx:]
-    y_train, y_test = y.iloc[:split_idx], y.iloc[split_idx:]
-
-    # Handle case where we don't have enough data for split
-    if len(X_test) == 0:
-        X_test = X_train
-        y_test = y_train
-
-    # Train the model
-    model.fit(
-        X_train, y_train,
-        eval_set=[(X_test, y_test)],         # validate on test set
-        verbose=False                         # don't print every tree
-    )
-
-    logger.info(f"XGBoost training complete. "
-               f"Trees built: {model.best_iteration}")
-
-    return model
-
-# ─────────────────────────────────────────
-# STEP 5 — Generate SHAP values
-# ─────────────────────────────────────────
-
-def generate_shap_values(model, X, feature_columns):
-    """
-    SHAP (SHapley Additive exPlanations) explains WHY
-    the model made each prediction.
-    
-    For each fan it tells you:
-    "This fan is high risk BECAUSE:
-     - missed 4 consecutive games (+34% risk)
-     - spend dropped 40% (-28% from average)
-     - sits in upper deck (+12% risk)"
-    
-    SHAP values can be positive (increases churn risk)
-    or negative (decreases churn risk).
-    """
-
-    logger.info("Generating SHAP values...")
-
-    # Create SHAP explainer
-    # TreeExplainer is optimized for tree-based models like XGBoost
-    explainer = shap.TreeExplainer(model)
-
-    # Calculate SHAP values for all fans
-    shap_values = explainer.shap_values(X)
-
-    # Convert to DataFrame for easy reading
-    shap_df = pd.DataFrame(
-        shap_values,
-        columns=feature_columns
-    )
-
-    logger.info("SHAP values generated")
-
-    return shap_df
-
-# ─────────────────────────────────────────
-# STEP 6 — Write results to ClickHouse
-# ─────────────────────────────────────────
-
-def write_results(model, X, y, df, shap_df, feature_columns):
-    """
-    Writes churn scores and SHAP values to ClickHouse.
-    Streamlit reads from here to show the analyst dashboard.
-    """
-
-    logger.info("Writing churn scores to ClickHouse...")
-
-    # Get churn probabilities for all fans
-    # predict_proba returns [prob_not_churn, prob_churn]
-    # we take index [1] = probability of churning
-    churn_probs = model.predict_proba(X)[:, 1]
-
-    # Write one row per fan
-    churn_rows = []
-    for i, (_, row) in enumerate(df.iterrows()):
-        prob = float(churn_probs[i])
-
-        # Classify risk level
-        if prob >= 0.7:
-            risk_level = 'high'
-        elif prob >= 0.4:
-            risk_level = 'medium'
-        else:
-            risk_level = 'low'
-
-        churn_rows.append({
-            'fan_id': int(row['fan_id']),
-            'churn_probability': prob,
-            'risk_level': risk_level,
-            'games_attended': int(row['games_attended']),
-            'avg_spend': float(row['avg_spend_per_transaction']),
-            'section_zone': row['section_zone'],
-            'scored_at': datetime.now()
-        })
-
-    clickhouse.execute('INSERT INTO churn_scores VALUES', churn_rows)
-    logger.info(f"Wrote {len(churn_rows)} churn scores")
-
-    # Write SHAP values
-    shap_rows = []
-    for i, (_, row) in enumerate(df.iterrows()):
-        for feature in feature_columns:
-            shap_rows.append({
-                'fan_id': int(row['fan_id']),
-                'feature_name': feature,
-                'shap_value': float(shap_df.iloc[i][feature]),
-                'scored_at': datetime.now()
-            })
-
-    clickhouse.execute('INSERT INTO churn_shap_values VALUES', shap_rows)
-    logger.info(f"Wrote {len(shap_rows)} SHAP values")
-
-# ─────────────────────────────────────────
-# MAIN
-# ─────────────────────────────────────────
 
 def main():
-    """
-    Runs the full XGBoost churn pipeline.
-    In production this runs monthly, 60 days before renewal.
-    For now run it manually to see predictions.
-    """
-
-    logger.info("XGBoost churn pipeline starting...")
-
-    # Step 1: create tables
-    create_churn_tables()
-
-    # Step 2: build features
-    df = build_fan_features()
-
-    if len(df) < 5:
-        logger.warning("Not enough fan data yet. "
-                      "Let the simulator run longer and try again.")
-        return
-
-    # Step 3: prepare features
-    X, y, df, feature_columns = prepare_features(df)
-
-    # Step 4: train model
-    model = train_xgboost(X, y)
-
-    # Step 5: generate SHAP values
-    shap_df = generate_shap_values(model, X, feature_columns)
-
-    # Step 6: write results
-    write_results(model, X, y, df, shap_df, feature_columns)
-
-    logger.info("XGBoost churn pipeline complete!")
-    logger.info("Open Streamlit to see results.")
+    create_tables()
+    df = build_training_set()
+    model, metrics = train_and_evaluate(df)
+    save_metrics(metrics)
+    score_current_fans(model)
 
 
 if __name__ == "__main__":

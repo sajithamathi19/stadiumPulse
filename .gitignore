@@ -38,3 +38,6 @@ dbt_packages/
 .dbt/
 dbt/.user.yml
 dashboard/next-env.d.ts
+eval/rag/results/dev_mistral.jsonl
+eval/rag/results/test_mistral.jsonl
+__pycache__/
